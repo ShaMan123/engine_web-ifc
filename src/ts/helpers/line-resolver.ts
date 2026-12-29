@@ -2,10 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { FromRawLineData, InheritanceDef, InversePropertyDef } from "../ifc-schema";
+import { FromRawLineData, InheritanceDef, InversePropertyDef, TypeInitialisers } from "../ifc-schema";
 import type { RawLineData } from "../web-ifc-api";
 import { type LineIndex, LineSet } from "./line-index";
 
+const LABEL = 2;
+const REAL = 4;
 const REF = 5;
 /** What the schema gives for a type code it does not know */
 const UNKNOWN_TYPE = "<WEB-IFC-TYPE-UNKNOWN>";
@@ -37,9 +39,34 @@ interface LineParser {
   GetNameFromTypeCode(type: number): string;
   GetTypeCodeFromName(name: string): number;
   ParseLines(text: Uint8Array, expressIDs: number[]): RawLineData[] | undefined;
+  /** Bytes of each edited line, undefined where an edit cannot be made */
+  EditLines(text: Uint8Array, edits: LineEdit[]): (Uint8Array | undefined)[] | undefined;
   ParseHeaderLine(text: Uint8Array, headerType: number): any;
   /** Pairs of the express ID of a line and one that its argument at `position` refers to */
   ParseReferences(text: Uint8Array, expressIDs: ArrayLike<number>, position: number): Uint32Array | undefined;
+}
+
+/** A new value for an argument of a line */
+export interface ArgumentEdit {
+  /**
+   * As in `RawLineData`, or a value that `IfcAPI.WriteLine` takes: `new Handle(1)` or `{ type: REF, value: 1 }` for
+   * a reference, `{ type: STRING, value: "a" }` for a text, an array for a list, null for `$` and undefined for `*`.
+   * A typed value such as `IFCLABEL('a')` is `{ type: LABEL, typecode: IFCLABEL, value: "a" }`.
+   */
+  value: any;
+  /** Position of the argument in the line, from 0. If left out, it is the index of this element in the array. */
+  position?: number;
+}
+
+/** Changes to make to a line when it is written. What is not given stays as it is in the source. */
+export interface LineEdit {
+  /** The line in the source */
+  expressID: number;
+  newExpressID?: number;
+  /** Type code, such as `IFCWALL` */
+  newType?: number;
+  /** New values for some or all of the arguments. The others stay as they are, and so does the number of arguments. */
+  arguments?: ArgumentEdit[];
 }
 
 /**
@@ -81,6 +108,54 @@ export class LineResolver {
       if (line?.ID !== id) throw new Error(`Line #${id} is not where it was indexed`);
       return line;
     });
+  }
+
+  /**
+   * Writes lines of the source with changes, for example to leave some lines out of a relation, to change a value,
+   * or to renumber lines. The source itself is not changed.
+   * @returns the bytes of each line, up to and including the closing `;`
+   * @throws if the file has no such line, if a line has no such argument, or if a value cannot be written
+   */
+  async editLines(edits: LineEdit[]): Promise<Uint8Array[]> {
+    if (edits.length === 0) return [];
+    const writable = edits.map((edit) => {
+      const { expressID, newExpressID } = edit;
+      if (this.index.getLineType(expressID) === 0) throw new Error(`The file has no line #${expressID}`);
+      if (newExpressID !== undefined && !(newExpressID > 0 && newExpressID === newExpressID >>> 0)) {
+        throw new Error(`${newExpressID} is not an express ID`);
+      }
+      const positions = new Set<number>();
+      const changes = edit.arguments?.map((change, i) => {
+        // the value itself, such as { type: REF, value: 1 }, would be taken for the number 1
+        if (!change || "type" in change) throw new Error("An argument has to be given as { value, position }");
+        const { value, position = i } = change;
+        if (position !== position >>> 0) throw new Error(`${position} is not the position of an argument`);
+        if (positions.has(position)) throw new Error(`Argument ${position} of line #${expressID} is given twice`);
+        positions.add(position);
+        return { position, value: this.toWritable(value) };
+      });
+      return { ...edit, arguments: changes };
+    });
+    const text = await this.index.readLines([...new Set(edits.map(({ expressID }) => expressID))]);
+    const lines = this.parser.EditLines(text, writable);
+    return edits.map(({ expressID }, i) => {
+      const line = lines?.[i];
+      if (!line) throw new Error(`Line #${expressID} cannot be edited like this, or is not where it was indexed`);
+      return line;
+    });
+  }
+
+  /** Raw data leaves out what the writer needs: which kind of value a typed value has, and the number of a real */
+  private toWritable(value: any): any {
+    if (Array.isArray(value)) return value.map((item) => this.toWritable(item));
+    if (value?.type === LABEL && value.label === undefined) {
+      const create = TypeInitialisers[this.schema]?.[value.typecode];
+      if (!create) throw new Error("The type of a value is not in the schema of the file");
+      const { type, name, internalValue, value: content } = create(value.value);
+      return { type: LABEL, label: name, valueType: type, internalValue, value: content };
+    }
+    if (value?.type === REAL && value.internalValue === undefined) return { type: REAL, internalValue: value.value };
+    return value;
   }
 
   /**
